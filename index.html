@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>星塵桔梗 - 律動星空版</title>
+    <style>
+        body { margin: 0; background-color: #000; overflow: hidden; cursor: pointer; }
+        #ui {
+            position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%);
+            color: #e0d7ff; font-family: sans-serif; text-align: center;
+            pointer-events: none; width: 100%; text-shadow: 0 0 10px rgba(180,160,255,0.8);
+        }
+        #info {
+            position: absolute; top: 10px; left: 10px; color: #d1c4e9; 
+            font-family: monospace; font-size: 12px; background: rgba(0,0,0,0.7); padding: 5px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="info">模式: 桔梗 & 星塵同步 | 狀態: <span id="status">待播放</span></div>
+
+<div id="ui">
+    <p><b>【點擊畫面：啟動星塵與桔梗】</b></p>
+    <p id="msg">音樂同步中：music.mp3</p>
+</div>
+
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+</script>
+
+<script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    let audioContext, analyser, dataArray, audioSource;
+    let isPlaying = false;
+
+    // --- 1. 初始化場景 ---
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(0, 0, 6);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    // --- 2. 共享粒子貼圖 ---
+    function createCircleTexture() {
+        const size = 64;
+        const canvas = document.createElement('canvas');
+        canvas.width = size; canvas.height = size;
+        const context = canvas.getContext('2d');
+        const gradient = context.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+        gradient.addColorStop(0, 'rgba(255,255,255,1)');
+        gradient.addColorStop(0.5, 'rgba(255,255,255,0.2)');
+        gradient.addColorStop(1, 'rgba(255,255,255,0)');
+        context.fillStyle = gradient;
+        context.fillRect(0, 0, size, size);
+        return new THREE.CanvasTexture(canvas);
+    }
+    const dotTex = createCircleTexture();
+
+    // --- 3. 桔梗材質與加載 ---
+    const flowerMaterial = new THREE.ShaderMaterial({
+        uniforms: { 
+            uTime: { value: 0 }, uProgress: { value: 0 }, uTexture: { value: dotTex }
+        },
+        vertexShader: `
+            uniform float uTime; uniform float uProgress; attribute vec3 aRandom;
+            varying float vOpacity;
+            void main() {
+                vec3 pos = position + aRandom * uProgress * 0.7; // 極致細微綻放
+                pos.y += sin(uTime * 0.4 + position.x) * 0.02; // 慢速漂浮
+                vOpacity = 0.8 - uProgress * 0.3;
+                vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+                gl_PointSize = (10.0 + 5.0 * uProgress) * (1.0 / -mvPos.z);
+                gl_Position = projectionMatrix * mvPos;
+            }
+        `,
+        fragmentShader: `
+            uniform sampler2D uTexture; varying float vOpacity;
+            void main() {
+                vec4 tex = texture2D(uTexture, gl_PointCoord);
+                gl_FragColor = tex * vec4(0.7, 0.6, 1.0, vOpacity);
+            }
+        `,
+        transparent: true, blending: THREE.AdditiveBlending, depthWrite: false
+    });
+
+    let flowerPoints;
+    new GLTFLoader().load('./桔梗.glb', (gltf) => {
+        const vertices = [];
+        gltf.scene.traverse(c => { if(c.isMesh) {
+            const p = c.geometry.attributes.position;
+            for(let i=0; i<p.count; i++) vertices.push(p.getX(i), p.getY(i), p.getZ(i));
+        }});
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+        const rnd = new Float32Array(vertices.length);
+        for(let i=0; i<rnd.length; i++) rnd[i] = (Math.random()-0.5)*2.0;
+        geo.setAttribute('aRandom', new THREE.BufferAttribute(rnd, 3));
+        flowerPoints = new THREE.Points(geo, flowerMaterial);
+        scene.add(flowerPoints);
+        const box = new THREE.Box3().setFromObject(flowerPoints);
+        flowerPoints.position.sub(box.getCenter(new THREE.Vector3()));
+    });
+
+    // --- 4. 背景星塵系統 ---
+    const starCount = 1500;
+    const starGeo = new THREE.BufferGeometry();
+    const starPos = new Float32Array(starCount * 3);
+    for(let i=0; i<starCount * 3; i++) starPos[i] = (Math.random() - 0.5) * 20; // 散佈在空間
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+
+    const starMaterial = new THREE.ShaderMaterial({
+        uniforms: { uTime: { value: 0 }, uMusic: { value: 0 }, uTexture: { value: dotTex } },
+        vertexShader: `
+            uniform float uTime; uniform float uMusic;
+            void main() {
+                vec3 pos = position;
+                // 星塵緩慢下落感
+                pos.y -= mod(uTime * 0.1 + position.x, 20.0) - 10.0;
+                vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+                // 大小隨音樂微弱閃爍
+                gl_PointSize = (2.0 + uMusic * 15.0) * (1.0 / -mvPos.z);
+                gl_Position = projectionMatrix * mvPos;
+            }
+        `,
+        fragmentShader: `
+            uniform sampler2D uTexture; uniform float uMusic;
+            void main() {
+                vec4 tex = texture2D(uTexture, gl_PointCoord);
+                // 音樂強時，星塵變亮
+                gl_FragColor = tex * vec4(0.8, 0.9, 1.0, 0.3 + uMusic * 0.5);
+            }
+        `,
+        transparent: true, blending: THREE.AdditiveBlending, depthWrite: false
+    });
+    const stars = new THREE.Points(starGeo, starMaterial);
+    scene.add(stars);
+
+    // --- 5. 音訊處理 ---
+    async function setupAudio() {
+        if (isPlaying) return;
+        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        analyser = audioContext.createAnalyser();
+        analyser.fftSize = 512;
+        try {
+            const response = await fetch('./music.mp3');
+            const buffer = await audioContext.decodeAudioData(await response.arrayBuffer());
+            audioSource = audioContext.createBufferSource();
+            audioSource.buffer = buffer;
+            audioSource.connect(analyser);
+            analyser.connect(audioContext.destination);
+            audioSource.loop = true;
+            audioSource.start(0);
+            dataArray = new Uint8Array(analyser.frequencyBinCount);
+            isPlaying = true;
+            document.getElementById('status').innerText = "星空律動中";
+        } catch (e) { document.getElementById('msg').innerText = "載入 music.mp3 失敗"; }
+    }
+    window.addEventListener('mousedown', setupAudio);
+
+    // --- 6. 動畫循環 ---
+    function animate() {
+        requestAnimationFrame(animate);
+        const time = performance.now() * 0.001;
+        if (flowerPoints) flowerPoints.rotation.y += 0.002;
+        stars.rotation.y += 0.0005;
+
+        if (isPlaying && analyser) {
+            analyser.getByteFrequencyData(dataArray);
+            let sum = 0;
+            for (let i = 0; i < 8; i++) sum += dataArray[i];
+            let avg = sum / 8;
+
+            // 桔梗：極致細微
+            let flowerTarget = Math.max((avg - 60) / 2800, 0);
+            flowerMaterial.uniforms.uProgress.value = THREE.MathUtils.lerp(
+                flowerMaterial.uniforms.uProgress.value, Math.min(flowerTarget, 0.1), 0.02
+            );
+            flowerMaterial.uniforms.uTime.value = time;
+
+            // 星塵：閃爍感
+            let starTarget = Math.max((avg - 50) / 1000, 0);
+            starMaterial.uniforms.uMusic.value = THREE.MathUtils.lerp(
+                starMaterial.uniforms.uMusic.value, Math.min(starTarget, 0.5), 0.05
+            );
+            starMaterial.uniforms.uTime.value = time;
+        }
+        controls.update();
+        renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+</script>
+</body>
+</html>
